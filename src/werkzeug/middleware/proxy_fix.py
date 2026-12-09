@@ -30,10 +30,44 @@ but trusted value from the closest proxy.
 
 from __future__ import annotations
 
+import re
 import typing as t
 import wsgiref.types as wt
 
 from ..http import parse_list_header
+from ..sansio.utils import _host_re
+
+# RFC 3986 scheme syntax.
+_scheme_re = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*", re.A)
+_port_re = re.compile(r"[1-9][0-9]{0,4}", re.A)
+# PEP 3333 SCRIPT_NAME starts with "/". Reject leading "//", "\", "?", "#",
+# whitespace, and control characters to avoid protocol-relative redirects or
+# query/fragment injection in built URLs.
+_prefix_re = re.compile(r"/(?:(?![/\\])[^\x00-\x20\x7f?#\\]+)?", re.A)
+
+
+def _is_valid_scheme(value: str) -> bool:
+    return _scheme_re.fullmatch(value) is not None
+
+
+def _is_valid_host(value: str) -> bool:
+    if (m := _host_re.fullmatch(value)) is None:
+        return False
+
+    port = m.group("port")
+    return port is None or 1 <= int(port) <= 65535
+
+
+def _is_valid_port(value: str) -> bool:
+    return _port_re.fullmatch(value) is not None and 1 <= int(value) <= 65535
+
+
+def _is_valid_prefix(value: str) -> bool:
+    return (
+        value.isascii()
+        and _prefix_re.fullmatch(value) is not None
+        and not any(seg in {".", ".."} for seg in value.split("/"))
+    )
 
 
 class ProxyFix:
@@ -70,6 +104,11 @@ class ProxyFix:
 
     .. versionchanged:: 3.2
         ``SERVER_NAME`` and ``SERVER_PORT`` are not modified.
+
+    .. versionchanged:: 3.2
+        The forwarded scheme, host, port, and prefix are validated. An invalid
+        value is ignored, as documented for all headers, instead of setting an
+        invalid WSGI value.
 
     .. versionchanged:: 1.0
         The ``num_proxies`` argument and attribute; the ``get_remote_addr`` method; and
@@ -149,19 +188,25 @@ class ProxyFix:
         ):
             environ["REMOTE_ADDR"] = x_for
 
-        if x_proto := self._get_real_value(
-            self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO")
-        ):
+        if (
+            x_proto := self._get_real_value(
+                self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO")
+            )
+        ) and _is_valid_scheme(x_proto):
             environ["wsgi.url_scheme"] = x_proto
 
-        if x_host := self._get_real_value(
-            self.x_host, environ_get("HTTP_X_FORWARDED_HOST")
-        ):
+        if (
+            x_host := self._get_real_value(
+                self.x_host, environ_get("HTTP_X_FORWARDED_HOST")
+            )
+        ) and _is_valid_host(x_host):
             environ["HTTP_HOST"] = x_host
 
-        if x_port := self._get_real_value(
-            self.x_port, environ_get("HTTP_X_FORWARDED_PORT")
-        ):
+        if (
+            x_port := self._get_real_value(
+                self.x_port, environ_get("HTTP_X_FORWARDED_PORT")
+            )
+        ) and _is_valid_port(x_port):
             if host := environ_get("HTTP_HOST"):
                 # "]" to check for IPv6 address without port
                 if ":" in host and not host.endswith("]"):
@@ -169,9 +214,11 @@ class ProxyFix:
 
                 environ["HTTP_HOST"] = f"{host}:{x_port}"
 
-        if x_prefix := self._get_real_value(
-            self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX")
-        ):
+        if (
+            x_prefix := self._get_real_value(
+                self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX")
+            )
+        ) and _is_valid_prefix(x_prefix):
             environ["SCRIPT_NAME"] = x_prefix
 
         return self.app(environ, start_response)
