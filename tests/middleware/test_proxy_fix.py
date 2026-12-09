@@ -194,3 +194,143 @@ def test_proxy_fix(monkeypatch, kwargs, base, url_root):
         response = Client(app).open(Request(environ))
 
     assert response.location == f"{url_root}parrot"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "headers", "expected_url_root", "expected_built"),
+    (
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/"},
+            "http://spam/",
+            "/parrot",
+            id="valid prefix root",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/v1..2/app/"},
+            "http://spam/v1..2/app/",
+            "/v1..2/app/parrot",
+            id="valid prefix trailing slash and dots in segment",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "foo"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix missing leading slash",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "//evil.com"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix protocol-relative",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/\\evil.com"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix backslash",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/foo?x=1"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix query",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/foo#frag"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix fragment",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/foo bar"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix whitespace",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/foo/../bar"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix dotdot segment",
+        ),
+        pytest.param(
+            {"x_prefix": 1},
+            {"HTTP_X_FORWARDED_PREFIX": "/caf\u00e9"},
+            "http://spam/",
+            "/parrot",
+            id="invalid prefix non-ascii",
+        ),
+        pytest.param(
+            {"x_proto": 1},
+            {"HTTP_X_FORWARDED_PROTO": "https://evil.com/?"},
+            "http://spam/",
+            "/parrot",
+            id="invalid proto",
+        ),
+        pytest.param(
+            {"x_host": 1},
+            {"HTTP_X_FORWARDED_HOST": "evil.com/path"},
+            "http://spam/",
+            "/parrot",
+            id="invalid host",
+        ),
+        pytest.param(
+            {"x_host": 1},
+            {"HTTP_X_FORWARDED_HOST": "evil.com:70000"},
+            "http://spam/",
+            "/parrot",
+            id="invalid host port range",
+        ),
+        pytest.param(
+            {"x_port": 1},
+            {"HTTP_X_FORWARDED_PORT": "8080/evil"},
+            "http://spam/",
+            "/parrot",
+            id="invalid port non-numeric",
+        ),
+        pytest.param(
+            {"x_port": 1},
+            {"HTTP_X_FORWARDED_PORT": "65536"},
+            "http://spam/",
+            "/parrot",
+            id="invalid port out of range",
+        ),
+        pytest.param(
+            {"x_port": 1},
+            {"HTTP_X_FORWARDED_PORT": "0"},
+            "http://spam/",
+            "/parrot",
+            id="invalid port zero",
+        ),
+    ),
+)
+def test_header_validation(kwargs, headers, expected_url_root, expected_built):
+    url_map = Map([Rule("/parrot", endpoint="parrot")])
+
+    @Request.application
+    def app(request):
+        assert request.url_root == expected_url_root
+        urls = url_map.bind_to_request(request)
+        built = urls.build("parrot")
+        assert built == expected_built
+        return redirect(built)
+
+    wrapped = ProxyFix(app, **kwargs)
+    environ = create_environ(
+        environ_overrides={
+            "REMOTE_ADDR": "192.168.0.1",
+            "HTTP_HOST": "spam",
+            **headers,
+        }
+    )
+    response = Client(wrapped).open(Request(environ))
+    assert response.location == expected_built
